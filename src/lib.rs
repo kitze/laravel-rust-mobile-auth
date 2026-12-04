@@ -17,6 +17,8 @@ pub use crate::service::{
     ResolvedMobileSession, is_valid_pkce_challenge, is_valid_pkce_verifier, sha256_b64url,
 };
 
+laravel::db::migrations!(fn migrations = "database/migrations");
+
 pub struct MobileAuthServiceProvider;
 
 impl ServiceProvider for MobileAuthServiceProvider {
@@ -26,7 +28,7 @@ impl ServiceProvider for MobileAuthServiceProvider {
 
     fn register(&self, app: &mut Registrar) {
         app.migrations()
-            .add(laravel::db::migrations!("database/migrations"));
+            .add(migrations());
 
         app.singleton(async |app| {
             let config = app.config().section::<MobileAuthConfig>().clone();

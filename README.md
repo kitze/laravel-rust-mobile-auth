@@ -201,7 +201,7 @@ PKCE S256 authorization code exchange and hashed opaque bearer sessions for nati
 
 # laravel-rust-mobile-auth
 
-PKCE S256 one-time authorization code primitive and hashed opaque bearer sessions for native SwiftUI and Jetpack Compose apps backed by **Laravel for Rust** (`laravel-rust >= 0.1.6`).
+PKCE S256 one-time authorization code primitive and hashed opaque bearer sessions for native SwiftUI and Jetpack Compose apps backed by **Laravel for Rust** (`laravel-rust >= 0.2.0`).
 
 ## Features
 
