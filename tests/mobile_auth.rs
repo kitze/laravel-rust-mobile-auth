@@ -17,6 +17,25 @@ fn configure(redirects: &'static str) -> ApplicationBuilder {
         .with_providers(|providers| {
             providers.add(MobileAuthServiceProvider);
         })
+        .with_routing(|routing, _| {
+            routing.api(|route| {
+                route.get(
+                    "/probe-non-ascii",
+                    |svc: Inject<MobileAuthService>, mut request: Request| async move {
+                        request.headers_mut().insert(
+                            laravel::http::header::AUTHORIZATION,
+                            laravel::http::HeaderValue::from_bytes(b"Bearer \xff\xfe").unwrap(),
+                        );
+                        let outcome = match svc.authenticate_request(&request).await? {
+                            laravel_rust_mobile_auth::MobileAuthOutcome::Missing => "missing",
+                            laravel_rust_mobile_auth::MobileAuthOutcome::Invalid => "invalid",
+                            laravel_rust_mobile_auth::MobileAuthOutcome::Valid(_) => "valid",
+                        };
+                        Ok::<_, laravel::Error>(outcome)
+                    },
+                );
+            });
+        })
         .refresh_database()
 }
 
@@ -145,5 +164,58 @@ async fn pkce_atomic_exchange_redaction_and_full_revocation(
     ));
 
     let (_pruned_codes, _pruned_sessions) = svc.prune_expired().await?;
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn renews_at_exact_renew_after_boundary_and_marks_non_ascii_auth_invalid(
+    app: Application,
+) -> laravel::Result<()> {
+    use laravel::db;
+    use laravel::testing::prelude::*;
+    use laravel::time::Timestamp;
+    use laravel_rust_mobile_auth::MobileAuthConfig;
+
+    let mut cfg = MobileAuthConfig::default();
+    cfg.token_prefix = "gms_".into();
+    cfg.allowed_redirect_uris_raw = "com.example.app:/cb".into();
+    cfg.session_ttl_secs = 60;
+    cfg.session_max_lifetime_secs = 300;
+    cfg.renew_after_secs = 59;
+    let svc = MobileAuthService::try_new(cfg).expect("valid config with renew_after = ttl - 1");
+
+    let issued = svc
+        .create_session("55", MobilePlatform::Ios, None)
+        .await
+        .expect("create session");
+
+    // Simulate updated_at = now - 59s (exact boundary) while expires_at = now + 1s (still live).
+    let now_secs = laravel::now().timestamp().as_second();
+    let updated_at = Timestamp::from_second(now_secs - 59).unwrap();
+    let expires_at = Timestamp::from_second(now_secs + 1).unwrap();
+    let sid = issued.session_id;
+    db::query!(
+        "UPDATE mobile_sessions SET updated_at = {updated_at}, expires_at = {expires_at} WHERE id = {sid}"
+    )
+    .update()
+    .await?;
+
+    // Resolving at exact renew_after_secs boundary must renew expires_at forward.
+    assert!(svc.resolve_session(&issued.token).await?.is_some());
+    let new_expires: Timestamp =
+        db::query!("SELECT expires_at FROM mobile_sessions WHERE id = {sid}")
+            .scalar()
+            .await?
+            .expect("session row");
+    assert!(
+        new_expires.as_second() > expires_at.as_second(),
+        "session should slide forward at exact renew_after_secs boundary"
+    );
+
+    // Non-ASCII Authorization header must classify as Invalid, not Missing.
+    let res = app.get("/api/probe-non-ascii").await;
+    res.assert_ok();
+    assert_eq!(res.text(), "invalid");
+
     Ok(())
 }

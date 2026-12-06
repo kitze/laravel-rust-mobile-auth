@@ -211,7 +211,10 @@ impl MobileAuthService {
     /// Case-insensitively extracts a borrowed bearer token matching the configured prefix & shape.
     pub fn parse_bearer<'a>(&self, request: &'a Request) -> Option<&'a str> {
         let header = request.header("authorization")?.trim();
-        if header.len() < 7 || !header[..7].eq_ignore_ascii_case("bearer ") {
+        if !header
+            .get(..7)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("bearer "))
+        {
             return None;
         }
         let token = header[7..].trim();
@@ -331,13 +334,7 @@ impl MobileAuthService {
         }
 
         let code_hash = format!("mobile-code:{}", sha256_b64url(code));
-        let now = laravel::now().timestamp();
-        let exp_secs = now
-            .as_second()
-            .checked_add(self.config.session_ttl_secs)
-            .ok_or_else(|| MobileAuthError::InvalidConfig("session_ttl_secs overflow".into()))?;
-        let session_expires_at = Timestamp::from_second(exp_secs)
-            .map_err(|_| MobileAuthError::InvalidConfig("invalid session expiry".into()))?;
+        let session_ttl_secs = self.config.session_ttl_secs;
 
         let clean_device = sanitize_device_name(device_name);
         let label = self.build_session_label(platform, clean_device.as_deref());
@@ -349,7 +346,7 @@ impl MobileAuthService {
         let token_hash = format!("mobile:{}", sha256_b64url(&token));
         let platform_str = platform.as_str().to_owned();
 
-        let tx_result: Result<Option<(String, i64)>, laravel::Error> = db::transaction(async |tx| {
+        let tx_result: Result<Option<(String, i64, Timestamp)>, laravel::Error> = db::transaction(async |tx| {
             let row = db::query!(
                 tx,
                 "SELECT id, user_id, redirect_uri, code_challenge, expires_at
@@ -369,6 +366,9 @@ impl MobileAuthService {
             let stored_challenge: String = row.try_get("code_challenge")?;
             let code_expires_at: Timestamp = row.try_get("expires_at")?;
 
+            // Sample clock inside the transaction after fetching the code so connection/lock waits
+            // cannot extend code lifetime past expiry.
+            let now = laravel::now().timestamp();
             if code_expires_at <= now || stored_redirect != redirect_uri {
                 return Ok(None);
             }
@@ -379,6 +379,13 @@ impl MobileAuthService {
             if !pkce_ok {
                 return Ok(None);
             }
+
+            let exp_secs = now
+                .as_second()
+                .checked_add(session_ttl_secs)
+                .ok_or_else(|| laravel::Error::msg("session_ttl_secs overflow"))?;
+            let session_expires_at = Timestamp::from_second(exp_secs)
+                .map_err(|_| laravel::Error::msg("invalid session expiry"))?;
 
             let deleted = db::query!(
                 tx,
@@ -407,11 +414,11 @@ impl MobileAuthService {
             .await?
             .unwrap_or(0);
 
-            Ok(Some((user_id, session_id)))
+            Ok(Some((user_id, session_id, session_expires_at)))
         })
         .await;
 
-        let Some((user_id, session_id)) = tx_result? else {
+        let Some((user_id, session_id, session_expires_at)) = tx_result? else {
             return Err(MobileAuthError::InvalidCode);
         };
 
@@ -504,11 +511,22 @@ impl MobileAuthService {
             .as_second()
             .saturating_add(self.config.session_max_lifetime_secs);
 
-        if session.expires_at <= now || now.as_second() >= max_exp_secs {
+        if now.as_second() >= max_exp_secs {
             let sid = session.id;
             let _ = db::query!("DELETE FROM mobile_sessions WHERE id = {sid}")
                 .delete()
                 .await;
+            return Ok(None);
+        }
+
+        if session.expires_at <= now {
+            let sid = session.id;
+            // Guard deletion against a concurrent sliding renewal so a stale read never revokes a live session.
+            let _ = db::query!(
+                "DELETE FROM mobile_sessions WHERE id = {sid} AND expires_at <= {now}"
+            )
+            .delete()
+            .await;
             return Ok(None);
         }
 
@@ -517,7 +535,9 @@ impl MobileAuthService {
         };
 
         // Conditional sliding renewal at most once per renew_after_secs, clamped to absolute lifetime.
-        if now.as_second() - session.updated_at.as_second() > self.config.renew_after_secs {
+        if now.as_second().saturating_sub(session.updated_at.as_second())
+            >= self.config.renew_after_secs
+        {
             let desired_secs = now
                 .as_second()
                 .saturating_add(self.config.session_ttl_secs)
@@ -551,8 +571,11 @@ impl MobileAuthService {
         &self,
         request: &Request,
     ) -> laravel::Result<MobileAuthOutcome> {
-        let Some(header) = request.header("authorization") else {
+        let Some(raw_header) = request.headers().get("authorization") else {
             return Ok(MobileAuthOutcome::Missing);
+        };
+        let Ok(header) = raw_header.to_str() else {
+            return Ok(MobileAuthOutcome::Invalid);
         };
         let Some(token) = self.parse_bearer(request) else {
             // Distinguish missing header from malformed/unmatched authorization header.
