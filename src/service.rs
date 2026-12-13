@@ -495,6 +495,16 @@ impl MobileAuthService {
         &self,
         token: &str,
     ) -> laravel::Result<Option<ResolvedMobileSession>> {
+        self.resolve_session_at(token, laravel::now().timestamp())
+            .await
+    }
+
+    /// Deterministic variant of [`Self::resolve_session`] evaluated at an explicit timestamp.
+    pub async fn resolve_session_at(
+        &self,
+        token: &str,
+        now: Timestamp,
+    ) -> laravel::Result<Option<ResolvedMobileSession>> {
         if self.config_error.is_some() || !self.is_plausible_bearer(token) {
             return Ok(None);
         }
@@ -505,7 +515,6 @@ impl MobileAuthService {
             return Ok(None);
         };
 
-        let now = laravel::now().timestamp();
         let max_exp_secs = session
             .created_at
             .as_second()
@@ -627,15 +636,30 @@ impl MobileAuthService {
         Ok(codes + sessions)
     }
 
-    /// Prunes expired authorization codes and expired sessions (call from a scheduled job).
+    /// Prunes expired authorization codes and expired sessions (both idle-expired and
+    /// absolute-lifetime-expired per `session_max_lifetime_secs`).
     pub async fn prune_expired(&self) -> laravel::Result<(u64, u64)> {
+        if let Some(err) = &self.config_error {
+            return Err(laravel::Error::msg(format!(
+                "mobile auth configuration is invalid: {err}"
+            )));
+        }
         let now = laravel::now().timestamp();
+        let absolute_cutoff_secs = now
+            .as_second()
+            .checked_sub(self.config.session_max_lifetime_secs)
+            .ok_or_else(|| laravel::Error::msg("session_max_lifetime_secs cutoff underflow"))?;
+        let absolute_cutoff = Timestamp::from_second(absolute_cutoff_secs)
+            .map_err(|_| laravel::Error::msg("invalid absolute retention cutoff timestamp"))?;
+
         let codes = db::query!("DELETE FROM mobile_auth_codes WHERE expires_at <= {now}")
             .delete()
             .await?;
-        let sessions = db::query!("DELETE FROM mobile_sessions WHERE expires_at <= {now}")
-            .delete()
-            .await?;
+        let sessions = db::query!(
+            "DELETE FROM mobile_sessions WHERE expires_at <= {now} OR created_at <= {absolute_cutoff}"
+        )
+        .delete()
+        .await?;
         Ok((codes, sessions))
     }
 }

@@ -39,12 +39,15 @@ impl MobileAuthConfig {
         let prefix = self.token_prefix.as_str();
         if prefix.is_empty()
             || prefix.len() > 24
-            || !prefix.is_ascii()
-            || prefix
-                .bytes()
-                .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+            || !prefix.bytes().all(|b| {
+                b.is_ascii_alphanumeric()
+                    || matches!(b, b'-' | b'.' | b'_' | b'~' | b'+' | b'/')
+            })
         {
-            return Err("MOBILE_AUTH_TOKEN_PREFIX must be 1..=24 printable non-whitespace ASCII bytes".into());
+            return Err(
+                "MOBILE_AUTH_TOKEN_PREFIX must contain 1..=24 valid HTTP Bearer token characters"
+                    .into(),
+            );
         }
         if self.code_ttl_secs < 30 || self.code_ttl_secs > 3600 {
             return Err("MOBILE_AUTH_CODE_TTL_SECS must be between 30 and 3600".into());
@@ -61,6 +64,33 @@ impl MobileAuthConfig {
         if self.renew_after_secs <= 0 || self.renew_after_secs >= self.session_ttl_secs {
             return Err(
                 "MOBILE_AUTH_RENEW_AFTER_SECS must be > 0 and < MOBILE_AUTH_SESSION_TTL_SECS"
+                    .into(),
+            );
+        }
+
+        let now = laravel::time::Timestamp::now().as_second();
+        for (name, seconds) in [
+            ("MOBILE_AUTH_SESSION_TTL_SECS", self.session_ttl_secs),
+            (
+                "MOBILE_AUTH_SESSION_MAX_LIFETIME_SECS",
+                self.session_max_lifetime_secs,
+            ),
+        ] {
+            let forward_ok = now
+                .checked_add(seconds)
+                .and_then(|secs| laravel::time::Timestamp::from_second(secs).ok())
+                .is_some();
+            if !forward_ok {
+                return Err(format!("{name} exceeds the supported timestamp range"));
+            }
+        }
+        let cutoff_ok = now
+            .checked_sub(self.session_max_lifetime_secs)
+            .and_then(|secs| laravel::time::Timestamp::from_second(secs).ok())
+            .is_some();
+        if !cutoff_ok {
+            return Err(
+                "MOBILE_AUTH_SESSION_MAX_LIFETIME_SECS exceeds the supported timestamp range"
                     .into(),
             );
         }

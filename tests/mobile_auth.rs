@@ -179,43 +179,161 @@ async fn renews_at_exact_renew_after_boundary_and_marks_non_ascii_auth_invalid(
     let mut cfg = MobileAuthConfig::default();
     cfg.token_prefix = "gms_".into();
     cfg.allowed_redirect_uris_raw = "com.example.app:/cb".into();
-    cfg.session_ttl_secs = 60;
-    cfg.session_max_lifetime_secs = 300;
+    cfg.session_ttl_secs = 120;
+    cfg.session_max_lifetime_secs = 600;
     cfg.renew_after_secs = 59;
-    let svc = MobileAuthService::try_new(cfg).expect("valid config with renew_after = ttl - 1");
+    let svc = MobileAuthService::try_new(cfg).expect("valid config");
 
     let issued = svc
         .create_session("55", MobilePlatform::Ios, None)
         .await
         .expect("create session");
 
-    // Simulate updated_at = now - 59s (exact boundary) while expires_at = now + 1s (still live).
-    let now_secs = laravel::now().timestamp().as_second();
-    let updated_at = Timestamp::from_second(now_secs - 59).unwrap();
-    let expires_at = Timestamp::from_second(now_secs + 1).unwrap();
+    // Test exact renewal boundaries deterministically using resolve_session_at with a fixed clock.
+    let base_secs = laravel::now().timestamp().as_second();
+    let created_at = Timestamp::from_second(base_secs - 100).unwrap();
+    let updated_at = Timestamp::from_second(base_secs).unwrap();
+    let initial_expires = Timestamp::from_second(base_secs + 120).unwrap();
     let sid = issued.session_id;
     db::query!(
-        "UPDATE mobile_sessions SET updated_at = {updated_at}, expires_at = {expires_at} WHERE id = {sid}"
+        "UPDATE mobile_sessions SET created_at = {created_at}, updated_at = {updated_at}, expires_at = {initial_expires} WHERE id = {sid}"
     )
     .update()
     .await?;
 
-    // Resolving at exact renew_after_secs boundary must renew expires_at forward.
-    assert!(svc.resolve_session(&issued.token).await?.is_some());
-    let new_expires: Timestamp =
+    // Elapsed = renew_after_secs - 1 (58s): must NOT renew.
+    let before_boundary = Timestamp::from_second(base_secs + 58).unwrap();
+    assert!(
+        svc.resolve_session_at(&issued.token, before_boundary)
+            .await?
+            .is_some()
+    );
+    let unchanged_expires: Timestamp =
         db::query!("SELECT expires_at FROM mobile_sessions WHERE id = {sid}")
             .scalar()
             .await?
             .expect("session row");
+    assert_eq!(unchanged_expires.as_second(), initial_expires.as_second());
+
+    // Elapsed = renew_after_secs (59s): MUST renew forward to base_secs + 59 + 120.
+    let at_boundary = Timestamp::from_second(base_secs + 59).unwrap();
     assert!(
-        new_expires.as_second() > expires_at.as_second(),
-        "session should slide forward at exact renew_after_secs boundary"
+        svc.resolve_session_at(&issued.token, at_boundary)
+            .await?
+            .is_some()
     );
+    let renewed_expires: Timestamp =
+        db::query!("SELECT expires_at FROM mobile_sessions WHERE id = {sid}")
+            .scalar()
+            .await?
+            .expect("session row");
+    assert_eq!(renewed_expires.as_second(), base_secs + 59 + 120);
+
+    // Elapsed = renew_after_secs + 1 (60s after updated_at = base_secs + 59): MUST renew again.
+    let after_boundary = Timestamp::from_second(base_secs + 59 + 60).unwrap();
+    assert!(
+        svc.resolve_session_at(&issued.token, after_boundary)
+            .await?
+            .is_some()
+    );
+    let second_renewed_expires: Timestamp =
+        db::query!("SELECT expires_at FROM mobile_sessions WHERE id = {sid}")
+            .scalar()
+            .await?
+            .expect("session row");
+    assert_eq!(second_renewed_expires.as_second(), base_secs + 59 + 60 + 120);
 
     // Non-ASCII Authorization header must classify as Invalid, not Missing.
     let res = app.get("/api/probe-non-ascii").await;
     res.assert_ok();
     assert_eq!(res.text(), "invalid");
+
+    Ok(())
+}
+
+#[test]
+fn config_validates_bearer_prefixes_and_representable_session_lifetimes() {
+    use laravel_rust_mobile_auth::MobileAuthConfig;
+
+    for valid_prefix in ["mob_", "mobile-", "app.v1_", "A~B+C/1"] {
+        let mut cfg = MobileAuthConfig::default();
+        cfg.token_prefix = valid_prefix.into();
+        assert!(
+            MobileAuthService::try_new(cfg).is_ok(),
+            "expected valid prefix {valid_prefix:?}"
+        );
+    }
+
+    for invalid_prefix in ["", "mobile:", "app=", "app,", "mob token", "a".repeat(25).as_str()] {
+        let mut cfg = MobileAuthConfig::default();
+        cfg.token_prefix = invalid_prefix.into();
+        assert!(
+            matches!(
+                MobileAuthService::try_new(cfg),
+                Err(MobileAuthError::InvalidConfig(_))
+            ),
+            "expected invalid prefix {invalid_prefix:?}"
+        );
+    }
+
+    // i64::MAX overflows addition with current timestamp.
+    let mut overflow_cfg = MobileAuthConfig::default();
+    overflow_cfg.session_ttl_secs = i64::MAX;
+    overflow_cfg.session_max_lifetime_secs = i64::MAX;
+    assert!(matches!(
+        MobileAuthService::try_new(overflow_cfg),
+        Err(MobileAuthError::InvalidConfig(_))
+    ));
+
+    // Value that fits in i64 but exceeds Timestamp's representable range (~+-9999 years).
+    let mut out_of_range_cfg = MobileAuthConfig::default();
+    out_of_range_cfg.session_ttl_secs = 1_000_000_000_000;
+    out_of_range_cfg.session_max_lifetime_secs = 1_000_000_000_000;
+    assert!(matches!(
+        MobileAuthService::try_new(out_of_range_cfg),
+        Err(MobileAuthError::InvalidConfig(_))
+    ));
+}
+
+#[laravel::test(app = create)]
+async fn prune_expired_enforces_shortened_absolute_max_lifetime(
+    _app: Application,
+) -> laravel::Result<()> {
+    use laravel::db;
+    use laravel::time::Timestamp;
+    use laravel_rust_mobile_auth::MobileAuthConfig;
+
+    let default_svc = MobileAuthService::try_new(MobileAuthConfig::default()).expect("default cfg");
+    let old_session = default_svc
+        .create_session("old-user", MobilePlatform::Ios, None)
+        .await
+        .expect("create old session");
+    let fresh_session = default_svc
+        .create_session("fresh-user", MobilePlatform::Android, None)
+        .await
+        .expect("create fresh session");
+
+    let now_secs = laravel::now().timestamp().as_second();
+    let eight_days_ago = Timestamp::from_second(now_secs - 8 * 86_400).unwrap();
+    let thirty_days_future = Timestamp::from_second(now_secs + 30 * 86_400).unwrap();
+    let old_id = old_session.session_id;
+    db::query!(
+        "UPDATE mobile_sessions SET created_at = {eight_days_ago}, expires_at = {thirty_days_future} WHERE id = {old_id}"
+    )
+    .update()
+    .await?;
+
+    // Shorten retention to 2-day idle TTL / 7-day absolute max lifetime.
+    let mut short_cfg = MobileAuthConfig::default();
+    short_cfg.session_ttl_secs = 2 * 86_400;
+    short_cfg.session_max_lifetime_secs = 7 * 86_400;
+    short_cfg.renew_after_secs = 3600;
+    let short_svc = MobileAuthService::try_new(short_cfg).expect("short cfg");
+
+    let (_pruned_codes, pruned_sessions) = short_svc.prune_expired().await?;
+    assert_eq!(pruned_sessions, 1);
+    assert!(short_svc.resolve_session(&old_session.token).await?.is_none());
+    assert!(short_svc.resolve_session(&fresh_session.token).await?.is_some());
 
     Ok(())
 }
